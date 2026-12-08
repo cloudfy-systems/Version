@@ -46,3 +46,36 @@ jobs:
           push=$(gh api repos/cloudfy-systems/Cloudfyblue -q '.permissions.push')
           echo "permissions.push = $push"
           test "$push" = "true"
+
+  # Mesma chamada que o notify-api.mjs do repo FLUTTER faz (fetch do Node, sem
+  # User-Agent proprio), nos tres tipos de runner usados pelos builds de la.
+  ClienteNode:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: fetch do Node com OIDC (link inexistente, nao altera nada)
+        shell: bash
+        run: |
+          cat > diag.mjs <<'JS'
+          const t = await (await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=cloudfy-api-downloads`,
+            { headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } })).json();
+          console.log('IP do runner:', (await (await fetch('https://checkip.amazonaws.com')).text()).trim());
+          const r = await fetch('https://api.cloudfy.net.br/H02SF0107A', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t.value}` },
+            body: JSON.stringify({ JSON: true, Parameters: { Versao: '0.0.0', NR_ID: 999999 } }),
+          });
+          const body = (await r.text()).slice(0, 300);
+          console.log(`HTTP ${r.status} server=${r.headers.get('server')} ${body}`);
+          if (r.status === 403 || body.includes('Chamada inv')) { console.log('❌ barrado'); process.exit(1); }
+          console.log('✅ chegou na API autenticado');
+          JS
+          node diag.mjs
