@@ -1,0 +1,281 @@
+name: Blue - Instalador na pasta downloads da retaguarda
+
+# Grava o instalador assinado do Cloudfy Blue (Windows) em
+#   https://app.padariananuvem.com/downloads/CloudfyBlue.exe
+# (EFS de producao, PVC frontendpvc, /H02AP01/downloads/CloudfyBlue.exe).
+#
+# Esse e o arquivo que o Blue baixa e executa na ATUALIZACAO FORCADA
+# (PDVLoginService.ForcarAtualizacaoAplicacao: CC400_VC_VERATU maior que a
+# versao instalada, disparado pela sincronizacao 76). O Blue nao confere hash
+# nem assinatura desse arquivo, entao a conferencia e feita aqui, antes de
+# gravar.
+#
+# Duas formas de uso:
+#   - chamado pelo "CloudfyBlue Gerar versao" (workflow_call), com o artifact
+#     do instalador e o sha256 calculado no job que assinou;
+#   - manual (workflow_dispatch), informando uma versao ja publicada em
+#     cloudfy-systems/Cloudfyblue; o hash e conferido contra o latest.yml.
+#
+# Auth: OIDC AWS (role github-actions-cloudfy-deploy, a mesma do deploy do
+# H02AP01), sem senha. So roda a partir da main.
+#
+# A troca e atomica (grava ao lado e renomeia) e o arquivo anterior fica em
+# /backup-instalador-blue/CloudfyBlue.exe.anterior no PVC (fora do que o nginx
+# publica).
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: "Versao ja publicada em cloudfy-systems/Cloudfyblue (ex.: 1.3.64)"
+        required: true
+        type: string
+      simular:
+        description: "Simular (copia, confere o hash e NAO troca o arquivo)?"
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      versao:
+        required: true
+        type: string
+      sha256:
+        description: "sha256 do instalador assinado, calculado no job que assinou"
+        required: false
+        default: ""
+        type: string
+      artifact:
+        description: "Artifact desta execucao com o instalador (vazio = baixa do release)"
+        required: false
+        default: ""
+        type: string
+      simular:
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  Publicar:
+    name: Publicar instalador (${{ inputs.versao }})
+    runs-on: ubuntu-latest
+    concurrency:
+      group: blue-instalador-retaguarda
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSAO: ${{ inputs.versao }}
+      SHA256_ESPERADO: ${{ inputs.sha256 }}
+      SIMULAR: ${{ inputs.simular }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      EKS_CLUSTER: ${{ vars.EKS_CLUSTER }}
+      K8S_NAMESPACE: default
+      PVC_CLAIM_NAME: frontendpvc
+      PASTA: /pvc/H02AP01/downloads
+      PASTA_BACKUP: /pvc/backup-instalador-blue
+      ARQUIVO: CloudfyBlue.exe
+      URL_PUBLICA: https://app.padariananuvem.com/downloads/CloudfyBlue.exe
+      POD_NAME: blue-instalador-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Validar entrada
+        run: |
+          if ! [[ "$VERSAO" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versao invalida: '$VERSAO' (esperado X.Y.Z)"
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::So roda a partir da main (ref atual: $GITHUB_REF)"
+            exit 1
+          fi
+          for V in AWS_REGION AWS_ROLE_ARN EKS_CLUSTER; do
+            if [ -z "${!V}" ]; then
+              echo "::error::Variable $V faltando no repo"
+              exit 1
+            fi
+          done
+          echo "versao=$VERSAO simular=$SIMULAR"
+
+      - name: Baixar artifact do instalador
+        if: ${{ inputs.artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: ./instalador
+
+      - name: Baixar instalador do release (cloudfy-systems/Cloudfyblue)
+        if: ${{ inputs.artifact == '' }}
+        run: |
+          mkdir -p instalador conferencia
+          BASE="https://github.com/cloudfy-systems/Cloudfyblue/releases/download/v$VERSAO"
+          curl -fsSL -o "instalador/Cloudfyblue-Setup-$VERSAO.exe" "$BASE/Cloudfyblue-Setup-$VERSAO.exe"
+          curl -fsSL -o conferencia/latest.yml "$BASE/latest.yml"
+          VERSAO_YML=$(grep -m1 '^version:' conferencia/latest.yml | awk '{print $2}' | tr -d "'\"\r")
+          SHA512_YML=$(grep -m1 '^sha512:' conferencia/latest.yml | awk '{print $2}' | tr -d "'\"\r")
+          SHA512_ARQ=$(openssl dgst -sha512 -binary "instalador/Cloudfyblue-Setup-$VERSAO.exe" | base64 -w0)
+          if [ "$VERSAO_YML" != "$VERSAO" ]; then
+            echo "::error::latest.yml e da versao '$VERSAO_YML', esperado '$VERSAO'"
+            exit 1
+          fi
+          if [ -z "$SHA512_YML" ] || [ "$SHA512_YML" != "$SHA512_ARQ" ]; then
+            echo "::error::sha512 do instalador nao bate com o latest.yml do release"
+            exit 1
+          fi
+          echo "sha512 confere com o latest.yml do release v$VERSAO"
+
+      - name: Conferir instalador
+        run: |
+          QTD=$(find instalador -type f -name '*.exe' | wc -l)
+          if [ "$QTD" != "1" ]; then
+            echo "::error::Esperado exatamente 1 instalador, encontrado(s) $QTD"
+            find instalador -type f
+            exit 1
+          fi
+          ARQ=$(find instalador -type f -name '*.exe')
+          case "$ARQ" in
+            *"$VERSAO"*) ;;
+            *) echo "::error::Nome do instalador nao contem a versao $VERSAO: $ARQ"; exit 1 ;;
+          esac
+          TAMANHO=$(stat -c %s "$ARQ")
+          MAGIC=$(head -c 2 "$ARQ")
+          SHA256=$(sha256sum "$ARQ" | cut -d' ' -f1)
+          if [ "$MAGIC" != "MZ" ] || [ "$TAMANHO" -lt 40000000 ]; then
+            echo "::error::Arquivo nao parece o instalador (magic=$MAGIC, $TAMANHO bytes)"
+            exit 1
+          fi
+          if [ -n "$SHA256_ESPERADO" ] && [ "${SHA256_ESPERADO,,}" != "$SHA256" ]; then
+            echo "::error::sha256 difere do calculado no job que assinou o instalador"
+            echo "esperado=${SHA256_ESPERADO,,}"
+            echo "obtido=$SHA256"
+            exit 1
+          fi
+          echo "Instalador: $ARQ ($TAMANHO bytes) sha256=$SHA256"
+          {
+            echo "ARQ=$ARQ"
+            echo "TAMANHO=$TAMANHO"
+            echo "SHA256=$SHA256"
+          } >> "$GITHUB_ENV"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configurar kubectl
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+
+      - name: Subir pod auxiliar com o PVC
+        run: |
+          kubectl -n "$K8S_NAMESPACE" delete pods -l app=blue-instalador-deploy --ignore-not-found
+          cat <<EOF | kubectl apply -n "$K8S_NAMESPACE" -f -
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: ${POD_NAME}
+            labels:
+              app: blue-instalador-deploy
+              deploy-job: "true"
+          spec:
+            restartPolicy: Never
+            activeDeadlineSeconds: 900
+            containers:
+              - name: copia
+                image: alpine:3.20
+                command: ["/bin/sh", "-c", "sleep 850"]
+                volumeMounts:
+                  - name: pvc
+                    mountPath: /pvc
+            volumes:
+              - name: pvc
+                persistentVolumeClaim:
+                  claimName: ${PVC_CLAIM_NAME}
+          EOF
+          kubectl -n "$K8S_NAMESPACE" wait --for=condition=Ready "pod/$POD_NAME" --timeout=180s
+
+      - name: Copiar, conferir e trocar o instalador
+        run: |
+          TMP="$PASTA/.$ARQUIVO.novo-$GITHUB_RUN_ID"
+          echo "Enviando $TAMANHO bytes para $TMP ..."
+          kubectl -n "$K8S_NAMESPACE" exec -i "$POD_NAME" -- sh -c "cat > '$TMP'" < "$ARQ"
+          kubectl -n "$K8S_NAMESPACE" exec "$POD_NAME" -- sh -c "
+            set -e
+            ATUAL='$PASTA/$ARQUIVO'
+            NOVO=\$(sha256sum '$TMP' | cut -d' ' -f1)
+            if [ \"\$NOVO\" != '$SHA256' ]; then
+              echo \"ERRO: copia corrompida (sha256 \$NOVO)\" >&2
+              rm -f '$TMP'
+              exit 1
+            fi
+            echo 'Copia conferida no PVC.'
+            if [ -f \"\$ATUAL\" ]; then
+              echo \"Atual:  \$(wc -c < \"\$ATUAL\") bytes sha256=\$(sha256sum \"\$ATUAL\" | cut -d' ' -f1)\"
+            else
+              echo 'Atual:  (nao existe)'
+            fi
+            echo \"Novo:   \$(wc -c < '$TMP') bytes sha256=\$NOVO\"
+            if [ '$SIMULAR' = 'true' ]; then
+              rm -f '$TMP'
+              echo 'SIMULACAO: arquivo de producao NAO foi alterado.'
+              exit 0
+            fi
+            if [ -f \"\$ATUAL\" ]; then
+              mkdir -p '$PASTA_BACKUP'
+              cp \"\$ATUAL\" '$PASTA_BACKUP/$ARQUIVO.anterior'
+              echo 'Copia do anterior em $PASTA_BACKUP/$ARQUIVO.anterior'
+            fi
+            mv -f '$TMP' \"\$ATUAL\"
+            FINAL=\$(sha256sum \"\$ATUAL\" | cut -d' ' -f1)
+            if [ \"\$FINAL\" != '$SHA256' ]; then
+              echo \"ERRO: arquivo final com sha256 \$FINAL\" >&2
+              exit 1
+            fi
+            echo 'Instalador trocado.'
+          "
+
+      - name: Conferir pelo endereco publico
+        if: ${{ !inputs.simular }}
+        run: |
+          HTTP=$(curl -sS -A "cloudfy-ci-version" -o publico.exe -w "%{http_code}" "$URL_PUBLICA" || true)
+          if [ "$HTTP" != "200" ]; then
+            echo "::warning::Nao foi possivel conferir pelo endereco publico (HTTP $HTTP). O arquivo no PVC ja foi conferido."
+            exit 0
+          fi
+          PUBLICO=$(sha256sum publico.exe | cut -d' ' -f1)
+          if [ "$PUBLICO" != "$SHA256" ]; then
+            echo "::error::$URL_PUBLICA entrega sha256 $PUBLICO, esperado $SHA256"
+            exit 1
+          fi
+          echo "$URL_PUBLICA entrega o instalador da versao $VERSAO (sha256 confere)."
+
+      - name: Resumo
+        if: success()
+        run: |
+          {
+            if [ "$SIMULAR" = "true" ]; then
+              echo "### Simulacao: instalador do Blue $VERSAO conferido, producao NAO alterada"
+            else
+              echo "### Instalador do Blue $VERSAO publicado na pasta downloads da retaguarda"
+            fi
+            echo ""
+            echo "- Endereco: $URL_PUBLICA"
+            echo "- Tamanho: $TAMANHO bytes"
+            echo "- sha256: \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostico em falha
+        if: failure()
+        run: |
+          kubectl -n "$K8S_NAMESPACE" describe pod "$POD_NAME" 2>&1 | tail -40 || true
+          kubectl -n "$K8S_NAMESPACE" get events --sort-by='.lastTimestamp' 2>&1 | tail -20 || true
+
+      - name: Remover pod auxiliar
+        if: always()
+        run: |
+          kubectl -n "$K8S_NAMESPACE" exec "$POD_NAME" -- sh -c "rm -f '$PASTA/.$ARQUIVO.novo-$GITHUB_RUN_ID'" 2>/dev/null || true
+          kubectl -n "$K8S_NAMESPACE" delete pod "$POD_NAME" --ignore-not-found --grace-period=5 2>/dev/null || true

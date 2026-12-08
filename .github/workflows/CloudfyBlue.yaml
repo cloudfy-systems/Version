@@ -19,6 +19,10 @@ on:
         description: "Publicar atualização automática (todo Cloudfy Blue Windows instalado recebe)?"
         default: true
         type: boolean
+      downloads:
+        description: "Atualizar o instalador da pasta downloads da retaguarda (usado pela atualização forçada)?"
+        default: true
+        type: boolean
 env:
   VERSION: ${{vars.VERSAO}}
   BUILD: ${{vars.build}}
@@ -38,6 +42,9 @@ jobs:
         working-directory: ionic5/PDV
     permissions:
       contents: write
+    outputs:
+      versao: ${{ steps.instalador.outputs.versao }}
+      sha256: ${{ steps.instalador.outputs.sha256 }}
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }} # Token de acesso ao GitHub, necessário para publicar releases
 
@@ -135,6 +142,24 @@ jobs:
           name: InstaladorBlueWindows
           path: |
             ionic5/PDV/dist/Cloudfyblue Setup ${{ env.VERSAO }}.exe
+      # Hash do instalador ja assinado: o job InstaladorRetaguarda so grava na
+      # pasta downloads da retaguarda um arquivo com exatamente este sha256.
+      - name: Conferir assinatura e calcular hash do instalador
+        id: instalador
+        if: ${{ inputs.windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versao = "${{ env.VERSAO }}"
+          $origem = "dist/Cloudfyblue Setup $versao.exe"
+          $assinatura = Get-AuthenticodeSignature $origem
+          if ($assinatura.Status -ne "Valid") {
+            throw "Instalador sem assinatura valida ($($assinatura.Status))."
+          }
+          $sha256 = (Get-FileHash $origem -Algorithm SHA256).Hash.ToLower()
+          "versao=$versao" >> $env:GITHUB_OUTPUT
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+          Write-Host "Instalador $versao assinado por $($assinatura.SignerCertificate.Subject), sha256=$sha256"
       # Atualizacao automatica (electron-updater): o Blue instalado consulta os
       # releases de cloudfy-systems/Cloudfyblue e le o latest.yml. O latest.yml
       # que o electron-builder gera e calculado ANTES da assinatura
@@ -584,3 +609,18 @@ jobs:
             --title "${{ env.VERSAO }}" \
             --notes "Cloudfy Blue ${{ env.VERSAO }} - atualizacao automatica." \
             --latest
+
+  # Grava o instalador assinado em app.padariananuvem.com/downloads/CloudfyBlue.exe,
+  # que e o arquivo baixado pela atualizacao forcada do Blue (CC400_VC_VERATU +
+  # sincronizacao 76). Roda depois do FinishJob: so publica versao ja registrada.
+  InstaladorRetaguarda:
+    needs: [Windows, FinishJob]
+    if: ${{ inputs.windows && inputs.downloads }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/BlueInstaladorRetaguarda.yml
+    with:
+      versao: ${{ needs.Windows.outputs.versao }}
+      sha256: ${{ needs.Windows.outputs.sha256 }}
+      artifact: InstaladorBlueWindows
