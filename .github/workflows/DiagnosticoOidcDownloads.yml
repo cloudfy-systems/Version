@@ -20,7 +20,7 @@ jobs:
           BODY='{"JSON": true,"Parameters": {"Versao":"0.0.0", "NR_ID": 999999}}'
           chamada() { # $1 = rotulo, $2 = host, $3.. = headers extras
             rotulo="$1"; host="$2"; shift 2
-            code=$(curl -s -o response.txt -D headers.txt -w "%{http_code}" -X POST "https://$host/H02SF0107A"               -H "Content-Type: application/json" "$@" -d "$BODY")
+            code=$(curl -s -o response.txt -D headers.txt -w "%{http_code}" -X POST "https://$host/H02SF0107A"               -A "cloudfy-ci-version" -H "Content-Type: application/json" "$@" -d "$BODY")
             echo "== $rotulo ($host): HTTP $code"
             grep -i "^server:\|^x-amzn\|^x-powered-by\|^content-type" headers.txt || true
             head -c 400 response.txt; echo

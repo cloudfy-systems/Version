@@ -483,7 +483,7 @@ jobs:
           echo "::add-mask::$OIDC"
           response=$(curl -s -o response.txt -w "%{http_code}" \
             -X POST https://api.cloudfy.net.br/H02SF0107A \
-            -H "Content-Type: application/json" \
+            -A "cloudfy-ci-version" -H "Content-Type: application/json" \
             -H "Authorization: Bearer $OIDC" \
             -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}", "URL": "${{env.URLANDROID}}", "NR_ID": 2}}')
 
@@ -508,7 +508,7 @@ jobs:
           echo "::add-mask::$OIDC"
           response=$(curl -s -o response.txt -w "%{http_code}" \
             -X POST https://api.cloudfy.net.br/H02SF0107A \
-            -H "Content-Type: application/json" \
+            -A "cloudfy-ci-version" -H "Content-Type: application/json" \
             -H "Authorization: Bearer $OIDC" \
             -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}", "URL": "${{env.URLWINDOWS}}", "NR_ID": 1}}')
 
