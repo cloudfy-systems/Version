@@ -1,0 +1,39 @@
+name: Diagnostico - OIDC da area de downloads
+
+# Confere, sem alterar nada, que este repositorio consegue autenticar por OIDC
+# na API da area de downloads e que o GH_TOKEN tem escrita no repositorio
+# cloudfy-systems/Cloudfyblue (atualizacao automatica do Cloudfy Blue).
+on:
+  workflow_dispatch:
+
+jobs:
+  Diagnostico:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: OIDC na API (link inexistente, nao altera nada)
+        run: |
+          OIDC=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=cloudfy-api-downloads" | jq -r '.value')
+          echo "::add-mask::$OIDC"
+          code=$(curl -s -o response.txt -w "%{http_code}" \
+            -X POST https://api.cloudfy.net.br/H02SF0107A \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $OIDC" \
+            -d '{"JSON": true,"Parameters": {"Versao":"0.0.0", "NR_ID": 999999}}')
+          echo "HTTP $code"
+          cat response.txt
+          if grep -q "Chamada inv" response.txt; then
+            echo "❌ A API recusou o token OIDC deste repositorio."
+            exit 1
+          fi
+          echo "✅ Token OIDC aceito (o erro acima, se houver, e do link inexistente)."
+      - name: GH_TOKEN com escrita no Cloudfyblue
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          push=$(gh api repos/cloudfy-systems/Cloudfyblue -q '.permissions.push')
+          echo "permissions.push = $push"
+          test "$push" = "true"

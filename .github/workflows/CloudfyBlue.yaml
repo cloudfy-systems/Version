@@ -15,6 +15,10 @@ on:
         description: "Gerar versão Android?"
         default: true
         type: boolean
+      autoupdate:
+        description: "Publicar atualização automática (todo Cloudfy Blue Windows instalado recebe)?"
+        default: true
+        type: boolean
 env:
   VERSION: ${{vars.VERSAO}}
   BUILD: ${{vars.build}}
@@ -131,6 +135,52 @@ jobs:
           name: InstaladorBlueWindows
           path: |
             ionic5/PDV/dist/Cloudfyblue Setup ${{ env.VERSAO }}.exe
+      # Atualizacao automatica (electron-updater): o Blue instalado consulta os
+      # releases de cloudfy-systems/Cloudfyblue e le o latest.yml. O latest.yml
+      # que o electron-builder gera e calculado ANTES da assinatura
+      # (SignInstaller.js), entao o hash nao bate com o instalador final. Aqui
+      # ele e refeito a partir do instalador ja assinado.
+      - name: Gerar arquivos da atualizacao automatica
+        if: ${{ inputs.windows && inputs.autoupdate }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versao = "${{ env.VERSAO }}"
+          $origem = "dist/Cloudfyblue Setup $versao.exe"
+          $nome = "Cloudfyblue-Setup-$versao.exe"
+          $assinatura = Get-AuthenticodeSignature $origem
+          if ($assinatura.Status -ne "Valid") {
+            throw "Instalador sem assinatura valida ($($assinatura.Status)); atualizacao automatica nao sera publicada."
+          }
+          New-Item -ItemType Directory -Force "dist/autoupdate" | Out-Null
+          Copy-Item $origem "dist/autoupdate/$nome"
+          $sha = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead((Resolve-Path "dist/autoupdate/$nome"))
+          try { $hash = [Convert]::ToBase64String($sha.ComputeHash($stream)) } finally { $stream.Dispose() }
+          $tamanho = (Get-Item "dist/autoupdate/$nome").Length
+          $data = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          $linhas = @(
+            "version: $versao",
+            "files:",
+            "  - url: $nome",
+            "    sha512: $hash",
+            "    size: $tamanho",
+            "path: $nome",
+            "sha512: $hash",
+            "releaseDate: '$data'",
+            ""
+          )
+          $destino = Join-Path (Resolve-Path "dist/autoupdate") "latest.yml"
+          [System.IO.File]::WriteAllText($destino, ($linhas -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content $destino
+      - name: Upload dos arquivos da atualizacao automatica
+        if: ${{ inputs.windows && inputs.autoupdate }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AtualizacaoAutomaticaBlueWindows
+          if-no-files-found: error
+          path: |
+            ionic5/PDV/dist/autoupdate/
 
   Android:
     runs-on: ubuntu-latest
@@ -317,6 +367,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write # token OIDC para a API da area de downloads
     defaults:
       run:
         working-directory: ./ionic5
@@ -372,7 +423,7 @@ jobs:
         working-directory: version-repo
         if: ${{ inputs.windows }}
         run: |
-          URLWINDOWS="https://github.com/cloudfysystems/Version/releases/download/v${{env.VERSAO}}Blue/Cloudfyblue.Setup.${{env.VERSAO}}.exe"
+          URLWINDOWS="https://github.com/cloudfy-systems/Version/releases/download/v${{env.VERSAO}}Blue/Cloudfyblue.Setup.${{env.VERSAO}}.exe"
           echo "$URLWINDOWS"
           TAGWINDOWS="<p><a href=\"$URLWINDOWS\">CloudfyBlueWindows.exe</a></p>"
           echo "$TAGWINDOWS"
@@ -383,7 +434,7 @@ jobs:
         if: ${{ inputs.android }}
         working-directory: version-repo
         run: |
-          URLANDROID="https://github.com/cloudfysystems/Version/releases/download/v${{env.VERSAO}}Blue/CloudfyBlue.apk"
+          URLANDROID="https://github.com/cloudfy-systems/Version/releases/download/v${{env.VERSAO}}Blue/CloudfyBlue.apk"
           echo "$URLANDROID"
           TAGANDROID="<p><a href=\"$URLANDROID\">CloudfyBlueAndroid.apk</a></p>"
           echo "$TAGANDROID"
@@ -423,10 +474,18 @@ jobs:
         id: api_call_android
         run: |
           echo "Chamando API de validação..."
+          OIDC=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=cloudfy-api-downloads" | jq -r '.value')
+          if [ -z "$OIDC" ] || [ "$OIDC" = "null" ]; then
+            echo "❌ Nao foi possivel obter o token OIDC do GitHub."
+            exit 1
+          fi
+          echo "::add-mask::$OIDC"
           response=$(curl -s -o response.txt -w "%{http_code}" \
             -X POST https://api.cloudfy.net.br/H02SF0107A \
             -H "Content-Type: application/json" \
-            -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}","PSW":"${{secrets.SENHA_API_ALTERAR_URL}}", "URL": "${{env.URLANDROID}}", "NR_ID": 2}}')
+            -H "Authorization: Bearer $OIDC" \
+            -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}", "URL": "${{env.URLANDROID}}", "NR_ID": 2}}')
 
           echo "Código HTTP: $response"
           cat response.txt
@@ -440,10 +499,18 @@ jobs:
         id: api_call_windows
         run: |
           echo "Chamando API de validação..."
+          OIDC=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=cloudfy-api-downloads" | jq -r '.value')
+          if [ -z "$OIDC" ] || [ "$OIDC" = "null" ]; then
+            echo "❌ Nao foi possivel obter o token OIDC do GitHub."
+            exit 1
+          fi
+          echo "::add-mask::$OIDC"
           response=$(curl -s -o response.txt -w "%{http_code}" \
             -X POST https://api.cloudfy.net.br/H02SF0107A \
             -H "Content-Type: application/json" \
-            -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}","PSW":"${{secrets.SENHA_API_ALTERAR_URL}}", "URL": "${{env.URLWINDOWS}}", "NR_ID": 1}}')
+            -H "Authorization: Bearer $OIDC" \
+            -d '{"JSON": true,"Parameters": {"Versao":"${{ env.VERSAO }}", "URL": "${{env.URLWINDOWS}}", "NR_ID": 1}}')
 
           echo "Código HTTP: $response"
           cat response.txt
@@ -490,3 +557,30 @@ jobs:
           add: "version.json"
         env:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+
+      # Atualizacao automatica: release em cloudfy-systems/Cloudfyblue (repositorio
+      # que o electron-updater do Blue consulta), tag vX.Y.Z, marcado como "latest".
+      # Fica por ultimo: se falhar, a versao ja foi gerada e registrada, e o erro
+      # aparece no job. O GH_TOKEN precisa de escrita em cloudfy-systems/Cloudfyblue.
+      - name: Download dos arquivos da atualizacao automatica
+        if: ${{ inputs.windows && inputs.autoupdate }}
+        uses: actions/download-artifact@v4
+        with:
+          name: AtualizacaoAutomaticaBlueWindows
+          path: ./downloadedUpdate
+      - name: Publicar atualizacao automatica do Blue (Windows)
+        if: ${{ inputs.windows && inputs.autoupdate }}
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          ls -la downloadedUpdate
+          test -f "downloadedUpdate/latest.yml"
+          test -f "downloadedUpdate/Cloudfyblue-Setup-${{ env.VERSAO }}.exe"
+          gh release create "v${{ env.VERSAO }}" \
+            "downloadedUpdate/Cloudfyblue-Setup-${{ env.VERSAO }}.exe" \
+            "downloadedUpdate/latest.yml" \
+            --repo cloudfy-systems/Cloudfyblue \
+            --title "${{ env.VERSAO }}" \
+            --notes "Cloudfy Blue ${{ env.VERSAO }} - atualizacao automatica." \
+            --latest
