@@ -15,16 +15,25 @@ jobs:
     steps:
       - name: OIDC na API (link inexistente, nao altera nada)
         run: |
-          OIDC=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=cloudfy-api-downloads" | jq -r '.value')
+          OIDC=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=cloudfy-api-downloads" | jq -r '.value')
           echo "::add-mask::$OIDC"
-          code=$(curl -s -o response.txt -w "%{http_code}" \
-            -X POST https://api.cloudfy.net.br/H02SF0107A \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer $OIDC" \
-            -d '{"JSON": true,"Parameters": {"Versao":"0.0.0", "NR_ID": 999999}}')
-          echo "HTTP $code"
-          cat response.txt
+          BODY='{"JSON": true,"Parameters": {"Versao":"0.0.0", "NR_ID": 999999}}'
+          chamada() { # $1 = rotulo, $2 = host, $3.. = headers extras
+            rotulo="$1"; host="$2"; shift 2
+            code=$(curl -s -o response.txt -D headers.txt -w "%{http_code}" -X POST "https://$host/H02SF0107A"               -H "Content-Type: application/json" "$@" -d "$BODY")
+            echo "== $rotulo ($host): HTTP $code"
+            grep -i "^server:\|^x-amzn\|^x-powered-by\|^content-type" headers.txt || true
+            head -c 400 response.txt; echo
+          }
+          echo "IP do runner: $(curl -s https://checkip.amazonaws.com)"
+          chamada "sem token" api.cloudfy.net.br
+          chamada "token falso" api.cloudfy.net.br -H "Authorization: Bearer abc.def.ghi"
+          chamada "token OIDC" api-st.cloudfy.net.br -H "Authorization: Bearer $OIDC"
+          chamada "token OIDC" api.cloudfy.net.br -H "Authorization: Bearer $OIDC"
+          if [ "$code" = "403" ]; then
+            echo "❌ Chamada barrada antes da API (403)."
+            exit 1
+          fi
           if grep -q "Chamada inv" response.txt; then
             echo "❌ A API recusou o token OIDC deste repositorio."
             exit 1
