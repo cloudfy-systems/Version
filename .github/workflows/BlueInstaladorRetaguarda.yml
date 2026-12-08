@@ -72,6 +72,7 @@ jobs:
       VERSAO: ${{ inputs.versao }}
       SHA256_ESPERADO: ${{ inputs.sha256 }}
       SIMULAR: ${{ inputs.simular }}
+      ARTIFACT: ${{ inputs.artifact }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
       EKS_CLUSTER: ${{ vars.EKS_CLUSTER }}
@@ -156,7 +157,16 @@ jobs:
             exit 1
           fi
           echo "Instalador: $ARQ ($TAMANHO bytes) sha256=$SHA256"
+          # Endereco de onde o pod baixa o instalador (sempre um release nosso;
+          # o pod so aceita o arquivo se o sha256 for o conferido acima).
+          if [ -n "$ARTIFACT" ]; then
+            URL_ORIGEM="https://github.com/cloudfy-systems/Version/releases/download/v${VERSAO}Blue/Cloudfyblue.Setup.${VERSAO}.exe"
+          else
+            URL_ORIGEM="https://github.com/cloudfy-systems/Cloudfyblue/releases/download/v${VERSAO}/Cloudfyblue-Setup-${VERSAO}.exe"
+          fi
+          echo "Origem para o pod: $URL_ORIGEM"
           {
+            echo "URL_ORIGEM=$URL_ORIGEM"
             echo "ARQ=$ARQ"
             echo "TAMANHO=$TAMANHO"
             echo "SHA256=$SHA256"
@@ -187,7 +197,13 @@ jobs:
             containers:
               - name: copia
                 image: alpine:3.20
-                command: ["/bin/sh", "-c", "sleep 850"]
+                command: ["/bin/sh", "-c", "apk add --no-cache curl >/dev/null && sleep 850"]
+                readinessProbe:
+                  exec:
+                    command: ["sh", "-c", "command -v curl >/dev/null"]
+                  initialDelaySeconds: 2
+                  periodSeconds: 2
+                  failureThreshold: 60
                 volumeMounts:
                   - name: pvc
                     mountPath: /pvc
@@ -201,8 +217,10 @@ jobs:
       - name: Copiar, conferir e trocar o instalador
         run: |
           TMP="$PASTA/.$ARQUIVO.novo-$GITHUB_RUN_ID"
-          echo "Enviando $TAMANHO bytes para $TMP ..."
-          kubectl -n "$K8S_NAMESPACE" exec -i "$POD_NAME" -- sh -c "cat > '$TMP'" < "$ARQ"
+          # O pod baixa o instalador do release (sem passar o arquivo pela
+          # entrada padrao do kubectl exec, que chegou vazia nos testes).
+          echo "Baixando no pod: $URL_ORIGEM -> $TMP"
+          kubectl -n "$K8S_NAMESPACE" exec "$POD_NAME" -- sh -c "curl -fsSL --retry 3 -o '$TMP' '$URL_ORIGEM'"
           kubectl -n "$K8S_NAMESPACE" exec "$POD_NAME" -- sh -c "
             set -e
             ATUAL='$PASTA/$ARQUIVO'
